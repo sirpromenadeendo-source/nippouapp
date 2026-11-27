@@ -375,6 +375,7 @@ textarea{resize:vertical;line-height:1.5}
     <button class="btn btn-orange" style="flex:1;min-width:120px" onclick="duplicateLastLog()">前日複製</button>
     <button class="btn btn-blue" style="flex:1;min-width:120px" onclick="exportExcel()">📥 Excel</button>
     <button class="btn btn-blue" style="flex:1;min-width:120px;background:#8e44ad" onclick="exportPDF()">📄 PDF</button>
+    <button class="btn btn-blue" style="flex:1;min-width:120px;background:#16a085" onclick="exportSummaryExcel()">📊 集計</button>
   </div>
   <div id="log-list"></div>
 </div>
@@ -2575,6 +2576,407 @@ function jukiStr(juki){
     if (j.ope>0) s += `（オペ${j.ope}名）`;
     return s;
   }).join('、');
+}
+
+// =============== 集計資料（Excel） ===============
+// 物件全体（全分冊）の日誌から、人工・重機稼働・作業内容を集計して1つのExcelにまとめる
+// シート: 1.集計サマリー / 2.月別集計 / 3.日別内訳 / 4.作業工程表 / 5.調査体制（報告書用）
+
+const SUM_NAVY = 'FF2C5F8A';
+const SUM_LIGHT = 'FFEEF4FA';
+const SUM_PERSON_KEYS = [
+  { key:'chosain', label:'調査員' },
+  { key:'hojoin',  label:'補助員' },
+  { key:'sagyoin', label:'作業員' },
+  { key:'sokuryo', label:'測量' }
+];
+
+function sumWareki(d){
+  const y = d.getFullYear();
+  if (y >= 2019) return `令和${y - 2018 === 1 ? '元' : (y - 2018)}年`;
+  return `平成${y - 1988}年`;
+}
+function sumDateJpWareki(s){
+  const d = new Date(s);
+  if (isNaN(d)) return s || '';
+  return `${sumWareki(d)}${d.getMonth()+1}月${d.getDate()}日`;
+}
+function sumMd(s){
+  const d = new Date(s);
+  if (isNaN(d)) return s || '';
+  return `${d.getMonth()+1}月${d.getDate()}日`;
+}
+function sumYoubi(s){
+  const d = new Date(s);
+  return isNaN(d) ? '' : ['日','月','火','水','木','金','土'][d.getDay()];
+}
+// 経過1行 → 作業カテゴリ名（「表土掘削〜A区」→「表土掘削」）
+function sumKeikaCategory(text){
+  if (!text) return '';
+  const head = String(text).split('〜')[0].trim();
+  return head || String(text).trim();
+}
+// 重機1件 → 集計キー（種別＋規格）
+function sumJukiKey(j){
+  return [j.type || '重機', j.weight || ''].filter(Boolean).join(' ');
+}
+
+// 物件全体の日誌を集める
+function collectAllLogsForSummary(){
+  const out = [];
+  (currentProject?.bunsatsu || []).forEach(b=>{
+    (b.logs || []).forEach(l=> out.push({ ...l, _bunsatsuNo: b.no }));
+  });
+  out.sort((a,b)=> (a.date||'').localeCompare(b.date||'') || (a.dayNo||0)-(b.dayNo||0));
+  return out;
+}
+
+// 集計本体（純粋関数：Excel生成と切り離してテストできるように）
+function buildSummaryData(logs, masterCategories){
+  const work = logs.filter(l => (l.status || '作業日') === '作業日');
+  const stop = logs.filter(l => (l.status || '作業日') !== '作業日');
+
+  const person = {}; SUM_PERSON_KEYS.forEach(p=> person[p.key] = 0);
+  let opeTotal = 0;
+  const juki = {};      // key -> { days:Set, units, ope }
+  const cats = {};      // name -> { dates:Set, first, last }
+  const months = {};    // 'YYYY-MM' -> {...}
+
+  work.forEach(l=>{
+    SUM_PERSON_KEYS.forEach(p=> person[p.key] += (parseInt(l[p.key]) || 0));
+    const ym = (l.date || '').slice(0,7);
+    if (!months[ym]) {
+      months[ym] = { days:0, units:0, ope:0 };
+      SUM_PERSON_KEYS.forEach(p=> months[ym][p.key] = 0);
+    }
+    const m = months[ym];
+    m.days++;
+    SUM_PERSON_KEYS.forEach(p=> m[p.key] += (parseInt(l[p.key]) || 0));
+
+    (l.juki || []).forEach(j=>{
+      const k = sumJukiKey(j);
+      const cnt = parseInt(j.count) || 1;
+      const ope = parseInt(j.ope) || 0;
+      if (!juki[k]) juki[k] = { days:new Set(), units:0, ope:0, type:j.type||'', weight:j.weight||'' };
+      juki[k].days.add(l.date);
+      juki[k].units += cnt;
+      juki[k].ope += ope;
+      opeTotal += ope;
+      m.units += cnt;
+      m.ope += ope;
+    });
+
+    (l.keika || []).forEach(t=>{
+      const c = sumKeikaCategory(t);
+      if (!c) return;
+      if (!cats[c]) cats[c] = { dates:new Set(), first:l.date, last:l.date };
+      cats[c].dates.add(l.date);
+      if (l.date < cats[c].first) cats[c].first = l.date;
+      if (l.date > cats[c].last)  cats[c].last  = l.date;
+    });
+  });
+
+  // 作業カテゴリの並び：マスタ順 → マスタに無いものは初出順
+  const order = (masterCategories || []).slice();
+  const catList = Object.keys(cats).sort((a,b)=>{
+    const ia = order.indexOf(a), ib = order.indexOf(b);
+    if (ia >= 0 && ib >= 0) return ia - ib;
+    if (ia >= 0) return -1;
+    if (ib >= 0) return 1;
+    return cats[a].first.localeCompare(cats[b].first);
+  });
+
+  const personTotal = SUM_PERSON_KEYS.reduce((s,p)=> s + person[p.key], 0);
+  return {
+    logs, work, stop,
+    first: logs.length ? logs[0].date : '',
+    last:  logs.length ? logs[logs.length-1].date : '',
+    person, personTotal, opeTotal,
+    juki, cats, catList, months
+  };
+}
+
+// ---- Excel 書式ヘルパー ----
+function sumBorder(cell){
+  const t = { style:'thin', color:{ argb:'FF999999' } };
+  cell.border = { top:t, left:t, bottom:t, right:t };
+}
+function sumHeaderRow(row){
+  row.eachCell(c=>{
+    c.font = { bold:true, color:{ argb:'FFFFFFFF' } };
+    c.fill = { type:'pattern', pattern:'solid', fgColor:{ argb:SUM_NAVY } };
+    c.alignment = { vertical:'middle', horizontal:'center', wrapText:true };
+    sumBorder(c);
+  });
+  row.height = 30;
+}
+function sumBodyRow(row, opts){
+  row.eachCell({ includeEmpty:true }, (c, col)=>{
+    sumBorder(c);
+    c.alignment = Object.assign({ vertical:'middle' }, c.alignment || {});
+    if (opts && opts.total){
+      c.font = { bold:true };
+      c.fill = { type:'pattern', pattern:'solid', fgColor:{ argb:SUM_LIGHT } };
+    }
+  });
+}
+function sumSectionTitle(ws, text){
+  const r = ws.addRow([text]);
+  r.getCell(1).font = { bold:true, size:12, color:{ argb:SUM_NAVY } };
+  r.height = 22;
+  return r;
+}
+function sumPage(ws, landscape){
+  ws.pageSetup = {
+    paperSize: 9, orientation: landscape ? 'landscape' : 'portrait',
+    fitToPage: true, fitToWidth: 1, fitToHeight: 0,
+    margins: { left:0.5, right:0.5, top:0.6, bottom:0.6, header:0.3, footer:0.3 }
+  };
+}
+
+async function exportSummaryExcel(){
+  if (!currentProject){ alert('物件が開かれていません'); return; }
+  if (typeof ExcelJS === 'undefined'){ alert('Excelライブラリが読み込まれていません（オフラインかもしれません）'); return; }
+  const logs = collectAllLogsForSummary();
+  if (logs.length === 0){ alert('集計できる日誌がありません'); return; }
+
+  const list = (currentProject.bunsatsu || []).map(b=>`第${b.no}冊（${(b.logs||[]).length}日）`).join('、');
+  if (!confirm(`次の分冊を合算して集計します。\n${list}\n\n※ このアプリに読み込まれていない分冊は含まれません。必要なら先に「📂開く」で読み込んでください。`)) return;
+
+  try {
+    const wb = await buildSummaryWorkbook(currentProject, logs, MASTERS.category);
+    const buf = await wb.xlsx.writeBuffer();
+    const blob = new Blob([buf], { type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+    const filename = `集計資料_${safeName(currentProject.name)}_${new Date().toISOString().slice(0,10)}.xlsx`;
+    saveAs(blob, filename);
+  } catch(err){
+    console.error(err);
+    alert('集計資料の出力に失敗しました: ' + err.message);
+  }
+}
+
+async function buildSummaryWorkbook(proj, logs, masterCategories){
+  const S = buildSummaryData(logs, masterCategories);
+  const wb = new ExcelJS.Workbook();
+  wb.creator = '調査日誌アプリ';
+  const projName = proj.name || '';
+  const periodStr = S.first ? `${S.first.replace(/-/g,'/')} 〜 ${S.last.replace(/-/g,'/')}` : '';
+
+  // ---------- 1. 集計サマリー ----------
+  {
+    const ws = wb.addWorksheet('集計サマリー');
+    ws.columns = [{width:28},{width:16},{width:16},{width:16},{width:16}];
+    const t = ws.addRow(['調査日誌 集計資料']);
+    t.getCell(1).font = { bold:true, size:16 };
+    ws.addRow([]);
+    [['現場名', projName],
+     ['集計期間', periodStr],
+     ['実働日数', S.work.length, '日'],
+     ['中止・休工', S.stop.length, '日'],
+     ['対象分冊', (proj.bunsatsu||[]).map(b=>`第${b.no}冊`).join('・')],
+     ['作成日', new Date().toLocaleDateString('ja-JP')]
+    ].forEach(v=>{
+      const r = ws.addRow(v);
+      r.getCell(1).font = { bold:true };
+      r.getCell(1).fill = { type:'pattern', pattern:'solid', fgColor:{ argb:SUM_LIGHT } };
+      for (let i=1;i<=3;i++) sumBorder(r.getCell(i));
+    });
+    ws.addRow([]);
+
+    sumSectionTitle(ws, '■ 人工（延べ人数・作業日のみ）');
+    sumHeaderRow(ws.addRow(['区分','延べ人数（人）','1日平均（人）']));
+    SUM_PERSON_KEYS.forEach(p=>{
+      const avg = S.work.length ? Math.round(S.person[p.key] / S.work.length * 10)/10 : 0;
+      const r = ws.addRow([p.label, S.person[p.key], avg]);
+      sumBodyRow(r);
+    });
+    const avgT = S.work.length ? Math.round(S.personTotal / S.work.length * 10)/10 : 0;
+    sumBodyRow(ws.addRow(['合計', S.personTotal, avgT]), { total:true });
+    if (S.opeTotal > 0) sumBodyRow(ws.addRow(['（参考）重機オペレーター', S.opeTotal, '']));
+    ws.addRow([]);
+
+    sumSectionTitle(ws, '■ 重機の稼働');
+    sumHeaderRow(ws.addRow(['機種・規格','稼働日数（日）','延べ台数（台）','オペ延べ（人）']));
+    const jk = Object.keys(S.juki);
+    if (jk.length === 0){
+      sumBodyRow(ws.addRow(['（稼働なし）','','','']));
+    } else {
+      let d=0,u=0,o=0;
+      jk.forEach(k=>{
+        const j = S.juki[k];
+        sumBodyRow(ws.addRow([k, j.days.size, j.units, j.ope]));
+        u += j.units; o += j.ope;
+      });
+      const allDays = new Set(); jk.forEach(k=> S.juki[k].days.forEach(x=>allDays.add(x)));
+      sumBodyRow(ws.addRow(['合計（いずれかが稼働した日）', allDays.size, u, o]), { total:true });
+    }
+    ws.addRow([]);
+
+    sumSectionTitle(ws, '■ 作業内容（実施日数）');
+    sumHeaderRow(ws.addRow(['作業内容','実施日数（日）','初日','最終日']));
+    if (S.catList.length === 0){
+      sumBodyRow(ws.addRow(['（記録なし）','','','']));
+    } else {
+      S.catList.forEach(c=>{
+        const x = S.cats[c];
+        sumBodyRow(ws.addRow([c, x.dates.size, x.first.replace(/-/g,'/'), x.last.replace(/-/g,'/')]));
+      });
+    }
+    ws.eachRow(r=> r.eachCell((c,col)=>{ if (col>=2 && typeof c.value === 'number') c.alignment = { horizontal:'right', vertical:'middle' }; }));
+    sumPage(ws, false);
+  }
+
+  // ---------- 2. 月別集計 ----------
+  {
+    const ws = wb.addWorksheet('月別集計');
+    const head = ['年月','実働日数', ...SUM_PERSON_KEYS.map(p=>p.label), '人工計', '重機延べ台数', 'オペ延べ'];
+    ws.columns = head.map((h,i)=>({ width: i===0 ? 12 : 11 }));
+    sumHeaderRow(ws.addRow(head));
+    const tot = { days:0, units:0, ope:0, persons:0 }; SUM_PERSON_KEYS.forEach(p=> tot[p.key]=0);
+    Object.keys(S.months).sort().forEach(ym=>{
+      const m = S.months[ym];
+      const pt = SUM_PERSON_KEYS.reduce((s,p)=> s + m[p.key], 0);
+      const [y,mo] = ym.split('-');
+      sumBodyRow(ws.addRow([`${y}年${parseInt(mo)}月`, m.days, ...SUM_PERSON_KEYS.map(p=>m[p.key]), pt, m.units, m.ope]));
+      tot.days += m.days; tot.units += m.units; tot.ope += m.ope; tot.persons += pt;
+      SUM_PERSON_KEYS.forEach(p=> tot[p.key] += m[p.key]);
+    });
+    sumBodyRow(ws.addRow(['合計', tot.days, ...SUM_PERSON_KEYS.map(p=>tot[p.key]), tot.persons, tot.units, tot.ope]), { total:true });
+    ws.views = [{ state:'frozen', ySplit:1 }];
+    sumPage(ws, false);
+  }
+
+  // ---------- 3. 日別内訳 ----------
+  {
+    const ws = wb.addWorksheet('日別内訳');
+    const head = ['日付','曜','分冊','日目/状況','天気', ...SUM_PERSON_KEYS.map(p=>p.label), '人工計', '重機', '重機台数', '作業内容'];
+    ws.columns = [
+      {width:12},{width:5},{width:6},{width:10},{width:8},
+      ...SUM_PERSON_KEYS.map(()=>({width:8})),
+      {width:8},{width:30},{width:9},{width:60}
+    ];
+    sumHeaderRow(ws.addRow(head));
+    S.logs.forEach(l=>{
+      const isWork = (l.status || '作業日') === '作業日';
+      const ps = SUM_PERSON_KEYS.map(p=> isWork ? (parseInt(l[p.key])||0) : 0);
+      const units = isWork ? (l.juki||[]).reduce((s,j)=> s + (parseInt(j.count)||1), 0) : 0;
+      const r = ws.addRow([
+        (l.date||'').replace(/-/g,'/'), sumYoubi(l.date), `第${l._bunsatsuNo||''}冊`,
+        isWork ? `第${l.dayNo||'?'}日目` : (l.status||''),
+        l.weather || '',
+        ...ps, ps.reduce((a,b)=>a+b,0),
+        isWork ? jukiStr(l.juki) : '', units || '',
+        isWork ? (l.keika||[]).join(' ／ ') : ''
+      ]);
+      sumBodyRow(r);
+      r.getCell(head.length).alignment = { wrapText:true, vertical:'middle' };
+      r.getCell(head.length - 2).alignment = { wrapText:true, vertical:'middle' };
+      if (!isWork) r.eachCell(c=> c.font = { color:{ argb:'FF999999' } });
+    });
+    const tr = ws.addRow(['合計','','',`${S.work.length}日`,'',
+      ...SUM_PERSON_KEYS.map(p=>S.person[p.key]), S.personTotal, '',
+      Object.values(S.juki).reduce((s,j)=>s+j.units,0), '']);
+    sumBodyRow(tr, { total:true });
+    ws.views = [{ state:'frozen', ySplit:1, xSplit:1 }];
+    ws.autoFilter = { from:{row:1,column:1}, to:{row:1,column:head.length} };
+    sumPage(ws, true);
+  }
+
+  // ---------- 4. 作業工程表（作業内容 × 作業日） ----------
+  {
+    const ws = wb.addWorksheet('作業工程表');
+    const days = S.work.map(l=>l.date);
+    const head = ['作業内容', '日数', ...days.map(d=>{ const x=new Date(d); return `${x.getMonth()+1}/${x.getDate()}`; })];
+    ws.columns = [{width:18},{width:6}, ...days.map(()=>({width:4.2}))];
+    const hr = ws.addRow(head);
+    sumHeaderRow(hr);
+    hr.height = 40;
+    for (let i=3;i<=head.length;i++) hr.getCell(i).alignment = { textRotation:90, horizontal:'center', vertical:'middle' };
+    S.catList.forEach(c=>{
+      const set = S.cats[c].dates;
+      const r = ws.addRow([c, set.size, ...days.map(d=> set.has(d) ? '■' : '')]);
+      sumBodyRow(r);
+      for (let i=3;i<=head.length;i++){
+        const cell = r.getCell(i);
+        cell.alignment = { horizontal:'center', vertical:'middle' };
+        if (cell.value === '■'){
+          cell.font = { color:{ argb:SUM_NAVY } };
+          cell.fill = { type:'pattern', pattern:'solid', fgColor:{ argb:'FFD6E4F0' } };
+        }
+      }
+    });
+    // 人工の行（工程表の下に日ごとの人工を並べる）
+    const pr = ws.addRow(['人工計', S.personTotal, ...S.work.map(l=> SUM_PERSON_KEYS.reduce((s,p)=> s+(parseInt(l[p.key])||0),0))]);
+    sumBodyRow(pr, { total:true });
+    for (let i=3;i<=head.length;i++) pr.getCell(i).alignment = { horizontal:'center', vertical:'middle' };
+    ws.views = [{ state:'frozen', ySplit:1, xSplit:2 }];
+    sumPage(ws, true);
+  }
+
+  // ---------- 5. 調査体制（報告書 第1章 用の文案） ----------
+  {
+    const ws = wb.addWorksheet('調査体制（報告書用）');
+    ws.columns = [{ width:100 }];
+    const add = (text, opt)=>{
+      const r = ws.addRow([text]);
+      const c = r.getCell(1);
+      c.alignment = { wrapText:true, vertical:'top' };
+      if (opt === 'h') { c.font = { bold:true, size:12, color:{ argb:SUM_NAVY } }; r.height = 22; }
+      if (opt === 'note') c.font = { color:{ argb:'FF888888' }, size:9 };
+      if (opt === 'body') r.height = Math.max(18, Math.ceil(String(text).length / 48) * 16);
+      return r;
+    };
+    add('第1章 調査の経緯と経過　―　自動作成の文案（内容を確認・加筆してご利用ください）', 'h');
+    add('※【　】の箇所は日誌に情報がないため手で補ってください。人数・日数は日誌の記録から自動集計しています。', 'note');
+    add('');
+
+    add('1　調査体制', 'h');
+    add('調査主体　　【発注者・調査主体名】');
+    add('調査担当　　【調査担当者名】（株式会社東京航業研究所）');
+    if (proj.defaultKinyu) add(`日誌記入　　${proj.defaultKinyu}`);
+    add('');
+
+    const pl = SUM_PERSON_KEYS.filter(p=> S.person[p.key] > 0).map(p=> `${p.label}延べ${S.person[p.key]}人`);
+    let body1 = S.first
+      ? `発掘調査は、${sumDateJpWareki(S.first)}から${sumDateJpWareki(S.last)}まで実施した（実働${S.work.length}日${S.stop.length ? `、ほかに雨天中止等${S.stop.length}日` : ''}）。`
+      : '';
+    if (pl.length) body1 += `調査には${pl.join('、')}（計延べ${S.personTotal}人）が従事した。`;
+    const jk = Object.keys(S.juki);
+    if (jk.length){
+      body1 += `重機は${jk.map(k=>`${k}を延べ${S.juki[k].days.size}日`).join('、')}使用した。`;
+    }
+    add('2　調査期間と従事者', 'h');
+    add(body1, 'body');
+    add('');
+
+    add('3　調査の経過', 'h');
+    const steps = S.catList.slice().sort((a,b)=> S.cats[a].first.localeCompare(S.cats[b].first));
+    // 同じ日（または同じ期間）の作業はひとつの文にまとめる
+    const groups = [];
+    steps.forEach(c=>{
+      const x = S.cats[c];
+      const key = x.first + '|' + x.last;
+      const g = groups.find(g=> g.key === key);
+      if (g) g.names.push(c);
+      else groups.push({ key, first:x.first, last:x.last, days:x.dates.size, names:[c] });
+    });
+    const sentences = groups.map(g=>{
+      const what = g.names.join('・');
+      return g.first === g.last
+        ? `${sumMd(g.first)}に${what}を行った。`
+        : `${sumMd(g.first)}から${sumMd(g.last)}にかけて${what}を行った（${g.days}日）。`;
+    });
+    // 1段落が長くなりすぎないよう、4文ずつ段落に分ける
+    for (let i=0; i<sentences.length; i+=4){
+      add(sentences.slice(i, i+4).join(''), 'body');
+    }
+    if (sentences.length === 0) add('（作業内容の記録がありません）');
+    add('');
+    add('※「調査の経過」は作業内容ごとの初日〜最終日を並べた下書きです。遺構の検出状況や所見は「日別内訳」シートや各日の日誌を参照して加筆してください。', 'note');
+    sumPage(ws, false);
+  }
+
+  return wb;
 }
 
 // =============== PDF出力 ===============
