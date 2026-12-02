@@ -3,7 +3,103 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<meta name="theme-color" content="#2c5f8a">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="調査日誌">
 <title>調査日誌 入力アプリ</title>
+<style>
+/* ===== アプリ内の確認・通知（ブラウザ標準のダイアログは使わない） ===== */
+html,body{overscroll-behavior:none}
+#uiDlg{display:none;position:fixed;inset:0;z-index:5000;background:rgba(10,25,40,.55);align-items:center;justify-content:center;padding:16px}
+#uiDlg.open{display:flex}
+#uiDlg .ui-card{background:#fff;border-radius:12px;max-width:460px;width:100%;padding:18px 16px 12px;box-shadow:0 10px 30px rgba(0,0,0,.25);max-height:86vh;display:flex;flex-direction:column}
+#uiDlg .ui-msg{font-size:15px;line-height:1.6;color:#213041;white-space:pre-wrap;margin-bottom:12px;overflow:auto}
+#uiDlg .ui-in{width:100%;padding:10px;border:1px solid #b7c6d6;border-radius:8px;font-size:16px;margin-bottom:12px;box-sizing:border-box}
+#uiDlg .ui-btns{display:flex;gap:8px;justify-content:flex-end}
+#uiDlg .ui-btns button{border:none;border-radius:8px;padding:10px 18px;font-size:15px;font-weight:700;cursor:pointer}
+#uiDlg .ui-cancel{background:#e8edf3;color:#213041}
+#uiDlg .ui-ok{background:#2c5f8a;color:#fff}
+#uiDlg .ui-ok.danger{background:#e74c3c}
+#uiToast{position:fixed;left:50%;bottom:24px;transform:translateX(-50%) translateY(20px);z-index:5100;background:rgba(21,42,62,.94);color:#fff;font-size:14px;line-height:1.5;padding:10px 16px;border-radius:10px;max-width:min(560px,92vw);white-space:pre-wrap;opacity:0;pointer-events:none;transition:opacity .2s,transform .2s}
+#uiToast.show{opacity:1;transform:translateX(-50%) translateY(0)}
+</style>
+<script>
+// ===== アプリ内の確認・入力・通知 =====
+//   ブラウザの alert / confirm / prompt は Android で「〇〇.github.io の内容」と出て
+//   警告のように見えるため、すべてアプリ内の表示に置き換える。
+var UI = (function(){
+  var dlg=null, toastEl=null, toastTimer=null, queue=Promise.resolve();
+  function ensure(){
+    if(dlg) return;
+    dlg=document.createElement('div'); dlg.id='uiDlg';
+    dlg.innerHTML='<div class="ui-card"><div class="ui-msg"></div><input class="ui-in"><div class="ui-btns"><button class="ui-cancel">キャンセル</button><button class="ui-ok">OK</button></div></div>';
+    document.body.appendChild(dlg);
+    toastEl=document.createElement('div'); toastEl.id='uiToast'; document.body.appendChild(toastEl);
+  }
+  function show(msg,o){
+    ensure(); o=o||{};
+    return new Promise(function(res){
+      var m=dlg.querySelector('.ui-msg'), inp=dlg.querySelector('.ui-in'), ok=dlg.querySelector('.ui-ok'), cc=dlg.querySelector('.ui-cancel');
+      m.textContent=String(msg);
+      inp.style.display=o.input?'':'none'; inp.value=o.def||'';
+      cc.style.display=o.noCancel?'none':''; cc.textContent=o.cancelText||'キャンセル';
+      ok.textContent=o.okText||'OK'; ok.classList.toggle('danger',!!o.danger);
+      dlg.classList.add('open');
+      if(o.input) setTimeout(function(){inp.focus();inp.select();},50);
+      function done(v){ dlg.classList.remove('open'); ok.onclick=cc.onclick=inp.onkeydown=null; res(v); }
+      ok.onclick=function(){ done(o.input?inp.value:true); };
+      cc.onclick=function(){ done(o.input?null:false); };
+      inp.onkeydown=function(e){ if(e.key==='Enter') ok.onclick(); };
+    });
+  }
+  function dialog(msg,o){ var p=queue.then(function(){return show(msg,o);}); queue=p.then(function(){},function(){}); return p; }
+  function toast(msg){
+    ensure(); toastEl.textContent=String(msg); toastEl.classList.add('show');
+    clearTimeout(toastTimer); toastTimer=setTimeout(function(){toastEl.classList.remove('show');},2800);
+  }
+  return {
+    confirm:function(msg,o){ return dialog(msg,o); },
+    prompt:function(msg,def){ return dialog(msg,{input:true,def:def}); },
+    toast:toast,
+    // 短い通知は画面下に出すだけ、長い結果報告は読めるようにOKで閉じる表示に
+    alert:function(msg){ msg=String(msg==null?'':msg); if(msg.length>40||msg.indexOf('\n')>=0) dialog(msg,{noCancel:true}); else toast(msg); }
+  };
+})();
+window.alert=function(msg){ UI.alert(msg); };
+
+// ===== ホーム画面に置けるアプリ（PWA）として動かす =====
+if('serviceWorker' in navigator && /^https?:$/.test(location.protocol)){
+  window.addEventListener('load',function(){ navigator.serviceWorker.register('sw.js').catch(function(){}); });
+}
+if(navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(function(){});
+
+// ===== Android の「戻る」で開いている画面だけを閉じる =====
+(function(){
+  var CLOSERS={ 'pmeta-modal':function(){ closePMetaModal(); }, 'draw-modal':function(){ closeDrawModal(); } };
+  var stack=[], ignore=0, byBack=false;
+  window.addEventListener('popstate',function(){
+    if(ignore>0){ ignore--; return; }
+    var id=stack.pop(); if(!id) return;
+    byBack=true; try{ CLOSERS[id](); }catch(e){} byBack=false;
+  });
+  window.addEventListener('DOMContentLoaded',function(){
+    Object.keys(CLOSERS).forEach(function(id){
+      var el=document.getElementById(id); if(!el) return;
+      var was=el.classList.contains('open');
+      new MutationObserver(function(){
+        var now=el.classList.contains('open'); if(now===was) return; was=now;
+        if(now){ stack.push(id); try{ history.pushState({nsModal:id},''); }catch(e){} }
+        else if(!byBack){ var i=stack.lastIndexOf(id); if(i>=0){ stack.splice(i,1); ignore++; history.back(); } }
+      }).observe(el,{attributes:true,attributeFilter:['class']});
+    });
+  });
+})();
+</script>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 body{font-family:'Hiragino Sans','Meiryo',sans-serif;font-size:15px;background:#f4f4f4;color:#222}
@@ -706,9 +802,36 @@ textarea{resize:vertical;line-height:1.5}
   </div>
 </div>
 
-<script src="https://cdnjs.cloudflare.com/ajax/libs/exceljs/4.4.0/exceljs.min.js"></script>
-<script src="https://cdnjs.cloudflare.com/ajax/libs/FileSaver.js/2.0.5/FileSaver.min.js"></script>
-<script src="https://cdn.jsdelivr.net/npm/idb@8/build/umd.js"></script>
+<!-- Excel出力・ファイル保存の部品は同梱（圏外・社内網の遮断でも使える）。以前はcdnjsから読んでいた。 -->
+<script src="exceljs.min.js"></script>
+<script src="FileSaver.min.js"></script>
+<script>
+// 保存の部品（以前は外部サイトの idb を読んでいた）。読み込めないと保存先が localStorage に
+// 切り替わり、圏外で書いた日誌が電波のある所で見えなくなる問題があったため、アプリ内に持つ。
+// 使うのは openDB と put / get / delete / getAllKeys だけ。
+var idb = (function(){
+  function req(r){ return new Promise(function(res,rej){ r.onsuccess=function(){res(r.result);}; r.onerror=function(){rej(r.error);}; }); }
+  function wrap(db){
+    function st(name,mode){ return db.transaction(name,mode).objectStore(name); }
+    function wr(name,fn){ return new Promise(function(res,rej){ var t=db.transaction(name,'readwrite'); var out; t.oncomplete=function(){res(out);}; t.onerror=function(){rej(t.error);}; t.onabort=function(){rej(t.error);}; out=fn(t.objectStore(name)); }); }
+    return {
+      objectStoreNames: db.objectStoreNames,
+      get: function(n,k){ return req(st(n,'readonly').get(k)); },
+      getAllKeys: function(n){ return req(st(n,'readonly').getAllKeys()); },
+      put: function(n,v,k){ return wr(n,function(s){ s.put(v,k); }); },
+      delete: function(n,k){ return wr(n,function(s){ s.delete(k); }); }
+    };
+  }
+  return { openDB: function(name,ver,o){
+    return new Promise(function(res,rej){
+      var r=indexedDB.open(name,ver);
+      r.onupgradeneeded=function(){ if(o&&o.upgrade) o.upgrade(r.result); };
+      r.onsuccess=function(){ res(wrap(r.result)); };
+      r.onerror=function(){ rej(r.error); };
+    });
+  }};
+})();
+</script>
 <script>
 // === Excel テンプレート（base64） ===
 const TEMPLATE_XLSX_B64 = `UEsDBBQAAAAIAHM2l1xGx01IlQAAAM0AAAAQAAAAZG9jUHJvcHMvYXBwLnhtbE3PTQvCMAwG4L9SdreZ
@@ -962,6 +1085,7 @@ async function getDB(){
     console.warn('idb library not loaded, falling back to localStorage');
     return null;
   }
+  try {
   _dbInstance = await idb.openDB(DB_NAME, DB_VERSION, {
     upgrade(db){
       if (!db.objectStoreNames.contains(DB_STORE)){
@@ -969,6 +1093,7 @@ async function getDB(){
       }
     }
   });
+  } catch(e){ console.warn('IndexedDB を開けません。localStorage を使います', e); return null; }
   return _dbInstance;
 }
 
@@ -1038,6 +1163,8 @@ async function loadData(){
   try {
     // 旧localStorage → IndexedDB 移行（初回のみ）
     await migrateFromLocalStorageIfNeeded();
+    // 圏外などで保存の部品が読めず localStorage に書かれた日誌を拾い直す
+    await recoverOfflineFallback();
 
     const m = await dbGet('masters');
     if (m){
@@ -1094,6 +1221,38 @@ async function migrateFromLocalStorageIfNeeded(){
   } catch(e){ console.error('migrate error:', e); }
 }
 
+// 以前の版で、保存の部品が読み込めなかったときに localStorage（キー project / masters / bunsatsuId）へ
+// 書かれた日誌を IndexedDB に戻す。いつもの保存と中身が違うときは本人に選んでもらい、
+// 選ばなかった方も消さずに IndexedDB に控え（project_backup_日時）として残す。
+async function recoverOfflineFallback(){
+  try {
+    let raw = null; try { raw = localStorage.getItem('project'); } catch(e){}
+    if (!raw) return;
+    let lsProj; try { lsProj = JSON.parse(raw); } catch(e){ return; }
+    if (!lsProj || !Array.isArray(lsProj.bunsatsu)) return;     // 調査日誌の形でなければ触らない
+    const db = await getDB(); if (!db) return;
+    const lsM = localStorage.getItem('masters'), lsB = localStorage.getItem('bunsatsuId');
+    const clearLS = ()=>{ ['project','masters','bunsatsuId'].forEach(k=>{ try{ localStorage.removeItem(k); }catch(e){} }); };
+    const putExtras = async ()=>{
+      if (lsM){ try { await db.put(DB_STORE, JSON.parse(lsM), 'masters'); } catch(e){} }
+      if (lsB) await db.put(DB_STORE, lsB, 'bunsatsuId');
+    };
+    const idbProj = await db.get(DB_STORE, 'project');
+    if (!idbProj){ await db.put(DB_STORE, lsProj, 'project'); await putExtras(); clearLS(); return; }
+    if (JSON.stringify(idbProj) === JSON.stringify(lsProj)){ clearLS(); return; }
+    const sum = p=>{ let n=0, last=''; (p.bunsatsu||[]).forEach(b=>(b.logs||[]).forEach(l=>{ n++; if ((l.date||'') > last) last = l.date; })); return `「${p.name||'名称なし'}」　日誌${n}件・最新の日付 ${last||'なし'}`; };
+    const useLS = await UI.confirm(
+      `電波のない状態などで、いつもと別の場所に保存された日誌が見つかりました。\n\n` +
+      `別の場所：${sum(lsProj)}\nいつもの場所：${sum(idbProj)}\n\n` +
+      `どちらを使いますか？　使わない方も消さずに控えとして残します。`,
+      { okText:'別の場所の方を使う', cancelText:'いつもの方を使う' });
+    const stamp = new Date().toISOString().replace(/[-:T]/g,'').slice(0,12);
+    if (useLS){ await db.put(DB_STORE, idbProj, 'project_backup_'+stamp); await db.put(DB_STORE, lsProj, 'project'); await putExtras(); }
+    else { await db.put(DB_STORE, lsProj, 'project_backup_'+stamp); }
+    clearLS();
+  } catch(e){ console.error('recover error:', e); }
+}
+
 function saveData(){
   // 非同期書き込みをスケジュール
   scheduleSave();
@@ -1101,8 +1260,8 @@ function saveData(){
 
 // キャッシュ・データを全削除（調査日誌アプリのキーのみ、同ドメインの他アプリは触らない）
 async function resetAllCache(){
-  if (!confirm('このアプリ（調査日誌）のブラウザ内データをすべて削除します。\n\n・現在の物件と分冊\n・すべての日誌と写真\n・カスタマイズしたマスタ\n\n※ 同じドメインで動く他のアプリ（土層台帳など）のデータには触りません。\n\n必要なら先に💾保存しましたか？よろしければ次へ。')) return;
-  const confirm2 = prompt('確認のため、半角英字で「RESET」と入力してください（大文字小文字区別なし）:', '');
+  if (!(await UI.confirm('このアプリ（調査日誌）のブラウザ内データをすべて削除します。\n\n・現在の物件と分冊\n・すべての日誌と写真\n・カスタマイズしたマスタ\n\n※ 同じドメインで動く他のアプリ（土層台帳など）のデータには触りません。\n\n必要なら先に💾保存しましたか？よろしければ次へ。'))) return;
+  const confirm2 = await UI.prompt('確認のため、半角英字で「RESET」と入力してください（大文字小文字区別なし）:', '');
   if (!confirm2 || confirm2.trim().toUpperCase() !== 'RESET'){
     alert('キャンセルしました');
     return;
@@ -1158,17 +1317,17 @@ function savePMeta(){
 }
 
 // 現在の分冊の番号を変更
-function renameBunsatsu(){
+async function renameBunsatsu(){
   const b = getCurrentBunsatsu();
   if (!b){ alert('物件が開かれていません'); return; }
-  const input = prompt(`第${b.no}冊の分冊番号を変更`, String(b.no));
+  const input = await UI.prompt(`第${b.no}冊の分冊番号を変更`, String(b.no));
   if (input === null) return;
   const newNo = parseInt(input);
   if (!newNo || newNo < 1 || newNo > 99){ alert('1〜99の数字を入力してください'); return; }
   // 他の分冊と被っていないか確認
   const conflict = currentProject.bunsatsu.find(bb => bb.id !== b.id && bb.no === newNo);
   if (conflict){
-    if (!confirm(`第${newNo}冊は既に存在します。入れ替えますか？`)) return;
+    if (!(await UI.confirm(`第${newNo}冊は既に存在します。入れ替えますか？`))) return;
     conflict.no = b.no;  // swap
   }
   b.no = newNo;
@@ -1181,7 +1340,7 @@ function renameBunsatsu(){
 }
 
 // 現在の分冊を削除
-function deleteBunsatsu(){
+async function deleteBunsatsu(){
   const b = getCurrentBunsatsu();
   if (!b){ alert('物件が開かれていません'); return; }
   if (currentProject.bunsatsu.length <= 1){
@@ -1189,7 +1348,7 @@ function deleteBunsatsu(){
     return;
   }
   const count = (b.logs||[]).length;
-  if (!confirm(`第${b.no}冊を削除しますか？\n（日誌 ${count} 件が失われます。保存が必要なら先に💾でJSON書き出しを）`)) return;
+  if (!(await UI.confirm(`第${b.no}冊を削除しますか？\n（日誌 ${count} 件が失われます。保存が必要なら先に💾でJSON書き出しを）`))) return;
   const idx = currentProject.bunsatsu.findIndex(x=>x.id===b.id);
   currentProject.bunsatsu.splice(idx, 1);
   // 次に表示する分冊を選ぶ
@@ -1265,7 +1424,7 @@ function switchBunsatsu(id){
 }
 
 // 分冊を追加
-function addBunsatsu(){
+async function addBunsatsu(){
   if (!currentProject){ alert('物件がありません。「＋新規」から開始してください。'); return; }
   const maxNo = currentProject.bunsatsu.reduce((m,b)=>Math.max(m, b.no||0), 0);
   const newB = {
@@ -1278,7 +1437,7 @@ function addBunsatsu(){
   if (currentProject.bunsatsu.length > 0){
     const prev = currentProject.bunsatsu[currentProject.bunsatsu.length - 1];
     if (prev.ikouList && prev.ikouList.length > 0){
-      if (confirm(`第${newB.no}冊を作成します。\n前の分冊の遺構タグ（${prev.ikouList.length}件）を引き継ぎますか？`)){
+      if (await UI.confirm(`第${newB.no}冊を作成します。\n前の分冊の遺構タグ（${prev.ikouList.length}件）を引き継ぎますか？`)){
         newB.ikouList = prev.ikouList.slice();
       }
     }
@@ -1296,13 +1455,13 @@ function addBunsatsu(){
 }
 
 // 新規物件を開始
-function newProject(){
+async function newProject(){
   if (currentProject){
-    if (!confirm('現在の作業データ（ブラウザ内）を破棄して新しい物件を開始しますか？\n必要なら先に「💾保存」でJSONに書き出してください。')) return;
+    if (!(await UI.confirm('現在の作業データ（ブラウザ内）を破棄して新しい物件を開始しますか？\n必要なら先に「💾保存」でJSONに書き出してください。'))) return;
   }
-  const name = prompt('現場名を入力してください', '');
+  const name = await UI.prompt('現場名を入力してください', '');
   if (!name) return;
-  const kinyu = prompt('記入者を入力してください（任意。後で変更可）', '') || '';
+  const kinyu = await UI.prompt('記入者を入力してください（任意。後で変更可）', '') || '';
   currentProject = {
     name: name.trim(),
     defaultKinyu: kinyu.trim(),
@@ -1365,13 +1524,13 @@ function handleJsonFile(e){
   e.target.value = '';
   if (!file) return;
   const reader = new FileReader();
-  reader.onload = ev => {
+  reader.onload = async ev => {
     try {
       const data = JSON.parse(ev.target.result);
       if (data.type !== 'chosa-nisshi'){
-        if (!confirm('このファイルは調査日誌アプリ形式と異なる可能性があります。それでも読み込みますか？')) return;
+        if (!(await UI.confirm('このファイルは調査日誌アプリ形式と異なる可能性があります。それでも読み込みますか？'))) return;
       }
-      loadJsonData(data);
+      await loadJsonData(data);
     } catch(err){
       alert('JSONの読み込みに失敗しました: ' + err.message);
     }
@@ -1380,7 +1539,7 @@ function handleJsonFile(e){
   reader.readAsText(file, 'utf-8');
 }
 
-function loadJsonData(data){
+async function loadJsonData(data){
   const projectName = data.projectName || '（名称なし）';
   const defaultKinyu = data.defaultKinyu || '';
   const bunsatsuNo = data.bunsatsuNo || 1;
@@ -1398,7 +1557,7 @@ function loadJsonData(data){
       logs: data.logs || []
     };
     if (existIdx >= 0){
-      if (!confirm(`同じ分冊（第${bunsatsuNo}冊）が既にあります。上書きしますか？`)) return;
+      if (!(await UI.confirm(`同じ分冊（第${bunsatsuNo}冊）が既にあります。上書きしますか？`))) return;
       currentProject.bunsatsu[existIdx] = newB;
     } else {
       currentProject.bunsatsu.push(newB);
@@ -1409,7 +1568,7 @@ function loadJsonData(data){
   } else {
     // 別物件 → 置き換え
     if (currentProject){
-      if (!confirm(`現在の物件「${currentProject.name}」を閉じて、「${projectName}」を開きますか？\n必要なら先に保存してください。`)) return;
+      if (!(await UI.confirm(`現在の物件「${currentProject.name}」を閉じて、「${projectName}」を開きますか？\n必要なら先に保存してください。`))) return;
     }
     currentProject = {
       name: projectName,
@@ -1426,7 +1585,7 @@ function loadJsonData(data){
 
   // マスタも読み込む（ユーザーに確認）
   if (data.masters){
-    if (confirm('ファイル内のマスタ（作業カテゴリ・遺構種別・重機・天気など）も読み込みますか？\n「いいえ」を選ぶと現在のマスタを維持します。')){
+    if (await UI.confirm('ファイル内のマスタ（作業カテゴリ・遺構種別・重機・天気など）も読み込みますか？\n「いいえ」を選ぶと現在のマスタを維持します。',{okText:'はい',cancelText:'いいえ'})){
       Object.keys(data.masters).forEach(k=>{
         if (Array.isArray(data.masters[k])) MASTERS[k] = data.masters[k].slice();
       });
@@ -1603,11 +1762,11 @@ function nextDayNo(){
 
 function cancelEdit(){ showPanel('logs'); }
 
-function deleteLog(){
+async function deleteLog(){
   if (!editingLogId) return;
   const b = getCurrentBunsatsu();
   if (!b) return;
-  if (!confirm('この日誌を削除しますか？')) return;
+  if (!(await UI.confirm('この日誌を削除しますか？'))) return;
   b.logs = (b.logs || []).filter(l=>l.id!==editingLogId);
   editingLogId = null;
   saveData();
@@ -2251,10 +2410,10 @@ function renderIkouTagMaster(){
   }
 }
 
-function removeIkouTag(tag){
+async function removeIkouTag(tag){
   const b = getCurrentBunsatsu();
   if (!b) return;
-  if (!confirm(`${tag} を削除しますか？（この分冊から）`)) return;
+  if (!(await UI.confirm(`${tag} を削除しますか？（この分冊から）`))) return;
   b.ikouList = (b.ikouList || []).filter(t=>t!==tag);
   selectedIkous.delete(tag);
   saveData();
@@ -2289,8 +2448,8 @@ function addMaster(key){
   buildCategoryButtons();
   buildTenkiButtons();
 }
-function removeMaster(key, idx){
-  if (!confirm('削除しますか？')) return;
+async function removeMaster(key, idx){
+  if (!(await UI.confirm('削除しますか？'))) return;
   MASTERS[key].splice(idx,1);
   saveData();
   renderMasterLists();
@@ -2380,8 +2539,8 @@ function compressImage(dataUrl, maxWidth, quality, cb){
   img.src = dataUrl;
 }
 
-function deletePhoto(index){
-  if (!confirm('この写真を削除しますか？')) return;
+async function deletePhoto(index){
+  if (!(await UI.confirm('この写真を削除しますか？'))) return;
   currentPhotos.splice(index, 1);
   renderPhotoGrid();
 }
@@ -2741,7 +2900,7 @@ async function exportSummaryExcel(){
   if (logs.length === 0){ alert('集計できる日誌がありません'); return; }
 
   const list = (currentProject.bunsatsu || []).map(b=>`第${b.no}冊（${(b.logs||[]).length}日）`).join('、');
-  if (!confirm(`次の分冊を合算して集計します。\n${list}\n\n※ このアプリに読み込まれていない分冊は含まれません。必要なら先に「📂開く」で読み込んでください。`)) return;
+  if (!(await UI.confirm(`次の分冊を合算して集計します。\n${list}\n\n※ このアプリに読み込まれていない分冊は含まれません。必要なら先に「📂開く」で読み込んでください。`))) return;
 
   try {
     const wb = await buildSummaryWorkbook(currentProject, logs, MASTERS.category);
