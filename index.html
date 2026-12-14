@@ -2780,6 +2780,31 @@ function sumJukiKey(j){
   return [j.type || '重機', j.weight || ''].filter(Boolean).join(' ');
 }
 
+// 1日分の経過 → 報告書の日付別経過の文言
+// 「表土掘削〜A区」「調査区壁整形〜A区」→「A区　表土掘削・調査区壁整形」のように場所ごとにまとめる
+function sumDayWorkText(l){
+  const st = l.status || '作業日';
+  if (st !== '作業日'){
+    if (st === '中止') return /雨/.test(l.weather || '') ? '雨天中止' : '作業中止';
+    return st;
+  }
+  const items = [];   // { target, cats:[] } または { plain }
+  (l.keika || []).forEach(t=>{
+    const text = String(t || '').trim();
+    if (!text) return;
+    const idx = text.indexOf('〜');
+    if (idx < 0){ items.push({ plain:text }); return; }
+    const cat = text.slice(0, idx).trim();
+    const target = text.slice(idx + 1).trim();
+    if (!target){ items.push({ plain:cat }); return; }
+    const g = items.find(x=> x.target === target);
+    if (g) g.cats.push(cat);
+    else items.push({ target, cats:[cat] });
+  });
+  if (items.length === 0) return '（作業内容未記入）';
+  return items.map(x=> x.plain || `${x.target}　${x.cats.join('・')}`).join('、');
+}
+
 // 物件全体の日誌を集める
 function collectAllLogsForSummary(){
   const out = [];
@@ -3075,9 +3100,11 @@ async function buildSummaryWorkbook(proj, logs, masterCategories){
   // ---------- 5. 調査体制（報告書 第1章 用の文案） ----------
   {
     const ws = wb.addWorksheet('調査体制（報告書用）');
-    ws.columns = [{ width:100 }];
+    // A列＝日付（日付ごとの経過表で使用）、B列＝内容。文章の行はA:Bを結合して1行で使う
+    ws.columns = [{ width:17 }, { width:83 }];
     const add = (text, opt)=>{
       const r = ws.addRow([text]);
+      ws.mergeCells(r.number, 1, r.number, 2);
       const c = r.getCell(1);
       c.alignment = { wrapText:true, vertical:'top' };
       if (opt === 'h') { c.font = { bold:true, size:12, color:{ argb:SUM_NAVY } }; r.height = 22; }
@@ -3109,29 +3136,36 @@ async function buildSummaryWorkbook(proj, logs, masterCategories){
     add('');
 
     add('3　調査の経過', 'h');
-    const steps = S.catList.slice().sort((a,b)=> S.cats[a].first.localeCompare(S.cats[b].first));
-    // 同じ日（または同じ期間）の作業はひとつの文にまとめる
-    const groups = [];
-    steps.forEach(c=>{
-      const x = S.cats[c];
-      const key = x.first + '|' + x.last;
-      const g = groups.find(g=> g.key === key);
-      if (g) g.names.push(c);
-      else groups.push({ key, first:x.first, last:x.last, days:x.dates.size, names:[c] });
-    });
-    const sentences = groups.map(g=>{
-      const what = g.names.join('・');
-      return g.first === g.last
-        ? `${sumMd(g.first)}に${what}を行った。`
-        : `${sumMd(g.first)}から${sumMd(g.last)}にかけて${what}を行った（${g.days}日）。`;
-    });
-    // 1段落が長くなりすぎないよう、4文ずつ段落に分ける
-    for (let i=0; i<sentences.length; i+=4){
-      add(sentences.slice(i, i+4).join(''), 'body');
+    if (S.first){
+      const sameYear = S.first.slice(0,4) === S.last.slice(0,4);
+      const lastStr = sameYear
+        ? `同年${sumMd(S.last)}`
+        : sumDateJpWareki(S.last);
+      add(`現地調査は${sumDateJpWareki(S.first)}から${lastStr}まで実施した。`, 'body');
+      add('【ここに作業の流れの概要（安全対策・調査区設定・掘削方法・記録方法・埋戻しなど）を加筆してください】', 'note');
+      add('');
+      add('以下、日付を追って調査の経過を記す。', 'body');
+      add('');
+      let curYear = '';
+      S.logs.forEach(l=>{
+        const d = new Date(l.date);
+        if (isNaN(d)) return;
+        const y = sumWareki(d);
+        if (y !== curYear){
+          curYear = y;
+          const yr = ws.addRow([y]);
+          ws.mergeCells(yr.number, 1, yr.number, 2);
+        }
+        const r = ws.addRow([`${d.getMonth()+1}月${d.getDate()}日（${sumYoubi(l.date)}）`, sumDayWorkText(l)]);
+        r.getCell(1).alignment = { vertical:'top', indent:1 };
+        r.getCell(2).alignment = { vertical:'top', wrapText:true };
+        r.height = Math.max(18, Math.ceil(String(r.getCell(2).value).length / 40) * 16);
+      });
+    } else {
+      add('（日誌の記録がありません）');
     }
-    if (sentences.length === 0) add('（作業内容の記録がありません）');
     add('');
-    add('※「調査の経過」は作業内容ごとの初日〜最終日を並べた下書きです。遺構の検出状況や所見は「日別内訳」シートや各日の日誌を参照して加筆してください。', 'note');
+    add('※ 日付ごとの経過は日誌の「経過」欄から自動作成しています（「表土掘削〜A区」は「A区　表土掘削」の形にまとめています）。', 'note');
     sumPage(ws, false);
   }
 
